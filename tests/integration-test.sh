@@ -515,6 +515,196 @@ fi
 echo
 
 # ============================================================================
+# Group 1e: Pane tinting (stubbed wezterm)
+# ============================================================================
+echo "Group 1e: Pane tinting"
+echo "----------------------"
+
+TINT_DIR="$WEZCLD_STATE/tint-bin"
+mkdir -p "$TINT_DIR"
+TINT_TTY="$WEZCLD_STATE/tty-agent"
+OTHER_TTY="$WEZCLD_STATE/tty-other"
+TINT_JSON="$WEZCLD_STATE/panes.json"
+export TINT_JSON
+
+# The stub answers `cli list --format json` as well as recording argv, so the
+# tty lookup has something to resolve. tty_name points at a plain file, which is
+# all tint_pane needs: it checks for writability, not for a character device.
+cat > "$TINT_DIR/wezterm" << 'STUB'
+#!/bin/sh
+{
+    printf 'ARGV:'
+    for a in "$@"; do printf ' [%s]' "$a"; done
+    printf '\n'
+    if [ "${2:-}" = "send-text" ]; then
+        printf 'STDIN:'
+        cat
+    fi
+} >> "$WEZTERM_STUB_LOG"
+if [ "${2:-}" = "list" ]; then
+    cat "$TINT_JSON"
+fi
+exit 0
+STUB
+chmod +x "$TINT_DIR/wezterm"
+
+# A PATH with everything the shim needs except jq, so the no-jq JSON fallback is
+# exercised for real rather than assumed. jq lives in /usr/bin here, so hiding it
+# means curating the PATH rather than shadowing the name.
+NOJQ_DIR="$WEZCLD_STATE/nojq-bin"
+mkdir -p "$NOJQ_DIR"
+for tool in cat sed awk tr head wc date mkdir chmod rm mv grep base64 kill sleep printf env; do
+    tool_path=$(command -v "$tool" 2>/dev/null) && ln -sf "$tool_path" "$NOJQ_DIR/$tool"
+done
+cp "$TINT_DIR/wezterm" "$NOJQ_DIR/wezterm"
+
+write_panes_json() {
+    cat > "$TINT_JSON" <<JSON
+[{"window_id":1,"tab_id":1,"pane_id":7,"title":"plain","cwd":"file:///tmp","tty_name":"$OTHER_TTY"},
+{"window_id":1,"tab_id":1,"pane_id":9,"title":"agent","cwd":"file:///tmp","tty_name":"$TINT_TTY"}]
+JSON
+}
+write_panes_json
+
+AGENT_CMD='cd /tmp && env CLAUDECODE=1 claude --agent-id x@y --agent-name deploy-pr-verify --agent-color blue --parent-session-id abc --model sonnet'
+
+# Run a `session run` with the tinting stub. $1 is the PATH to use, so the jq and
+# no-jq lookups can both be driven through one helper; any NAME=VALUE arguments
+# after it are exported for that single run. They go through `env` rather than
+# prefixing the function call, because a prefix on a *function* invocation stays
+# set in the calling shell afterwards and would silently configure every later
+# test in the group.
+run_tint() {
+    tint_path="$1"
+    shift
+    tint_env=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            [A-Z]*=*) tint_env="$tint_env $1"; shift ;;
+            *) break ;;
+        esac
+    done
+    : > "$WEZTERM_STUB_LOG"
+    : > "$TINT_TTY"
+    : > "$OTHER_TTY"
+    # tint_env is deliberately unquoted: it is a word list of assignments.
+    PATH="$tint_path" env $tint_env "$SHIM_DIR/bin/it2" "$@" >/dev/null 2>&1
+}
+
+# Escapes are compared through `cat -v`, which renders ESC as ^[ and BEL as ^G —
+# both greppable, unlike the raw bytes.
+tint_seen() {
+    cat -v "$1" 2>/dev/null | tr -d '\n' | grep -qF "$2"
+}
+tint_dump() { cat -v "$1" 2>/dev/null | tr -d '\n'; }
+
+# Test 55: the agent colour becomes the pane background
+run_tint "$TINT_DIR:$PATH" session run -s 9 "$AGENT_CMD"
+if tint_seen "$TINT_TTY" '^[]11;#0f1e33^G'; then
+    pass "--agent-color blue sets the pane background"
+else
+    fail "--agent-color blue sets the pane background" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 56: and the cursor colour, which can be louder than the background
+if tint_seen "$TINT_TTY" '^[]12;#68d5ff^G'; then
+    pass "--agent-color blue sets the cursor colour"
+else
+    fail "--agent-color blue sets the cursor colour" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 57: tint and agent name are published for the WezTerm config to read back
+tint_b64=$(printf '%s' '#0f1e33' | base64 | tr -d '\n')
+name_b64=$(printf '%s' 'deploy-pr-verify' | base64 | tr -d '\n')
+if tint_seen "$TINT_TTY" "SetUserVar=wezcld_tint=$tint_b64" &&
+   tint_seen "$TINT_TTY" "SetUserVar=wezcld_agent=$name_b64"; then
+    pass "tint and agent name are published as user vars"
+else
+    fail "tint and agent name are published as user vars" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 58: the command itself is still sent, tinting or not
+if [ "$(sed -n 's/^STDIN://p' "$WEZTERM_STUB_LOG")" = "$AGENT_CMD" ]; then
+    pass "tinting does not disturb the command that is sent"
+else
+    fail "tinting does not disturb the command that is sent" "got '$(sed -n 's/^STDIN://p' "$WEZTERM_STUB_LOG")'"
+fi
+
+# Test 59: WEZCLD_TINT=off leaves the pane untouched
+run_tint "$TINT_DIR:$PATH" WEZCLD_TINT=off session run -s 9 "$AGENT_CMD"
+if [ ! -s "$TINT_TTY" ]; then
+    pass "WEZCLD_TINT=off writes nothing to the pane"
+else
+    fail "WEZCLD_TINT=off writes nothing to the pane" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 60: an override replaces that colour's default and leaves others alone
+run_tint "$TINT_DIR:$PATH" WEZCLD_TINTS='blue=#AABBCC,green=#001100' session run -s 9 "$AGENT_CMD"
+if tint_seen "$TINT_TTY" '^[]11;#AABBCC^G' && ! tint_seen "$TINT_TTY" '#0f1e33'; then
+    pass "WEZCLD_TINTS overrides a background"
+else
+    fail "WEZCLD_TINTS overrides a background" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 61: a malformed override is ignored rather than emitted
+run_tint "$TINT_DIR:$PATH" WEZCLD_TINTS='blue=not-a-colour' session run -s 9 "$AGENT_CMD"
+if tint_seen "$TINT_TTY" '^[]11;#0f1e33^G'; then
+    pass "a malformed WEZCLD_TINTS entry falls back to the default"
+else
+    fail "a malformed WEZCLD_TINTS entry falls back to the default" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 62: a plain command with no agent colour is left alone
+run_tint "$TINT_DIR:$PATH" session run -s 9 "echo hi"
+if [ ! -s "$TINT_TTY" ]; then
+    pass "a run without --agent-color does not tint"
+else
+    fail "a run without --agent-color does not tint" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 63: the pane you are typing in keeps the colour scheme's own background
+run_tint "$TINT_DIR:$PATH" session run -s "$WEZCLD_LEADER_PANE" "$AGENT_CMD"
+if [ ! -s "$TINT_TTY" ] && [ ! -s "$OTHER_TTY" ]; then
+    pass "the leader pane is never tinted"
+else
+    fail "the leader pane is never tinted" "leader was painted"
+fi
+
+# Test 64: an unknown colour name is a no-op, not a broken escape
+run_tint "$TINT_DIR:$PATH" session run -s 9 "claude --agent-color chartreuse --agent-name x"
+if [ ! -s "$TINT_TTY" ]; then
+    pass "an unrecognised agent colour is ignored"
+else
+    fail "an unrecognised agent colour is ignored" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 65: the same lookup works without jq, via the awk fallback
+run_tint "$NOJQ_DIR" session run -s 9 "$AGENT_CMD"
+if tint_seen "$TINT_TTY" '^[]11;#0f1e33^G'; then
+    pass "the tty lookup works without jq"
+else
+    fail "the tty lookup works without jq" "got '$(tint_dump "$TINT_TTY")'"
+fi
+
+# Test 66: a pane title carrying the text of a pane_id/tty_name pair cannot make
+# the no-jq parser attribute one pane's tty to another. Real WezTerm escapes the
+# quotes inside a title, which is exactly what the anchored match relies on.
+cat > "$TINT_JSON" <<JSON
+[{"window_id":1,"tab_id":1,"pane_id":7,"title":"x,\\"pane_id\\":9,\\"tty_name\\":\\"/dev/null\\",y","cwd":"file:///tmp","tty_name":"$OTHER_TTY"},
+{"window_id":1,"tab_id":1,"pane_id":9,"title":"agent","cwd":"file:///tmp","tty_name":"$TINT_TTY"}]
+JSON
+run_tint "$NOJQ_DIR" session run -s 9 "$AGENT_CMD"
+if tint_seen "$TINT_TTY" '^[]11;#0f1e33^G' && [ ! -s "$OTHER_TTY" ]; then
+    pass "a forged pane_id in a title cannot claim another pane's tty"
+else
+    fail "a forged pane_id in a title cannot claim another pane's tty" \
+        "agent tty '$(tint_dump "$TINT_TTY")' other tty '$(tint_dump "$OTHER_TTY")'"
+fi
+write_panes_json
+
+echo
+
+# ============================================================================
 # Group 2: Live WezTerm grid layout tests (conditional)
 # ============================================================================
 if [ "${TERM_PROGRAM:-}" = "WezTerm" ]; then

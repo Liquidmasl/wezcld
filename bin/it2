@@ -215,6 +215,157 @@ prune_stale_panes() {
     mv "$tmp" "$GRID_FILE"
 }
 
+# --- Pane tinting ----------------------------------------------------------
+# Claude Code puts each teammate's colour on the command line it asks us to run
+# (`--agent-color blue`). WezTerm draws no per-pane border and offers no per-pane
+# label, so that colour gets painted onto the pane instead: OSC 11 sets its
+# background, OSC 12 its cursor. Both are per-pane in WezTerm.
+#
+# The escapes go straight to the pane's tty rather than being prepended to the
+# command we type into it, so nothing lands in the agent shell's history and the
+# visible command line stays the one Claude asked for.
+#
+# The tint and the agent name are published as user vars too, which the WezTerm
+# config reads back: the tint so a temporary alert highlight can be undone
+# without the config having to know this palette, and the name so the window
+# title can say who is sitting in which pane.
+#
+# Set WEZCLD_TINT=off to disable. Override individual backgrounds with
+# WEZCLD_TINTS="blue=#0f1e33,green=#14240f"; a colour left out keeps its default.
+
+# Default backgrounds, one per colour Claude may hand out (the ANSI names, plus
+# their bright variants, which are treated the same). Deliberately very dark:
+# these sit under a translucent, blurred window, where a mid-tone reads as mud.
+tint_default() {
+    case "$1" in
+        black|brightBlack)     printf '%s' '#151820' ;;
+        red|brightRed)         printf '%s' '#2b1219' ;;
+        green|brightGreen)     printf '%s' '#14240f' ;;
+        yellow|brightYellow)   printf '%s' '#291f0d' ;;
+        blue|brightBlue)       printf '%s' '#0f1e33' ;;
+        magenta|brightMagenta) printf '%s' '#23132c' ;;
+        cyan|brightCyan)       printf '%s' '#0d262b' ;;
+        white|brightWhite)     printf '%s' '#1c2027' ;;
+        *)                     return 1 ;;
+    esac
+}
+
+# Cursor colour for the same colour name, at full strength — it is a few cells,
+# so it can afford to be loud where the background cannot.
+cursor_default() {
+    case "$1" in
+        black|brightBlack)     printf '%s' '#8a9199' ;;
+        red|brightRed)         printf '%s' '#ff6565' ;;
+        green|brightGreen)     printf '%s' '#aad94c' ;;
+        yellow|brightYellow)   printf '%s' '#ffd580' ;;
+        blue|brightBlue)       printf '%s' '#68d5ff' ;;
+        magenta|brightMagenta) printf '%s' '#d2a6ff' ;;
+        cyan|brightCyan)       printf '%s' '#95e6cb' ;;
+        white|brightWhite)     printf '%s' '#e6e1cf' ;;
+        *)                     return 1 ;;
+    esac
+}
+
+# Look up one colour in the WEZCLD_TINTS override list. The name is checked
+# before it reaches sed: it becomes part of a pattern, and a value carrying
+# regex metacharacters would otherwise match entries it was never meant to.
+tint_override() {
+    [ -n "${WEZCLD_TINTS:-}" ] || return 1
+    case "$1" in
+        ''|*[!A-Za-z]*) return 1 ;;
+    esac
+    to_val=$(printf '%s' "$WEZCLD_TINTS" | tr -d ' \t' | tr ',' '\n' |
+        sed -n "s/^$1=\\(#[0-9A-Fa-f]\\{6\\}\\)\$/\\1/p" | head -n 1)
+    [ -n "$to_val" ] || return 1
+    printf '%s' "$to_val"
+}
+
+# Emit an OSC 1337 SetUserVar sequence, which is how WezTerm takes user vars.
+# Newlines are stripped from the base64: GNU coreutils wraps at 76 columns, and a
+# wrapped payload is not a valid escape sequence.
+set_user_var() {
+    printf '\033]1337;SetUserVar=%s=%s\007' \
+        "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
+}
+
+# Pull `--flag value` or `--flag=value` out of a command line. The value charset
+# stops at whitespace and quotes, so a match cannot drag the rest of the line in
+# with it, and the length cap keeps a pathological line from being scanned twice.
+extract_flag() {
+    printf '%s' "$2" |
+        sed -n "s/.*--$1[= ]\\{1,\\}\\([A-Za-z0-9_.:@-]\\{1,64\\}\\).*/\\1/p" |
+        head -n 1
+}
+
+# Find a pane's tty device. JSON is requested for the same reason
+# prune_stale_panes does it: the human-readable table's columns are not an
+# interface.
+pane_tty() {
+    pt_json=$(wezterm cli list --format json 2>/dev/null) || return 1
+    [ -n "$pt_json" ] || return 1
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$pt_json" |
+            jq -r --arg p "$1" '.[] | select(.pane_id == ($p | tonumber)) | .tty_name' \
+                2>/dev/null | head -n 1
+        return 0
+    fi
+    # No jq: split on commas and match anchored fragments that keep their quotes,
+    # exactly as prune_stale_panes does. A pane title is content-controlled and
+    # may contain the text `"pane_id": 7`, but inside a JSON string those quotes
+    # arrive escaped, so such a fragment can never begin with a bare `"pane_id":`
+    # — matching unanchored would let one pane's title claim another pane's tty.
+    printf '%s' "$pt_json" | tr ',' '\n' | tr -d ' \t' | awk -v want="$1" '
+        /^"pane_id":[0-9]+$/ { cur = substr($0, 11) }
+        /^"tty_name":"/ {
+            if (cur == want) {
+                v = substr($0, 13)
+                q = index(v, "\"")
+                if (q > 0) { v = substr(v, 1, q - 1) }
+                print v
+                exit
+            }
+        }'
+}
+
+# Paint a pane to match the agent about to be launched in it. Every step is
+# best-effort and silent: a pane that cannot be tinted still has to run its
+# agent, and tinting is not worth failing a send over.
+tint_pane() {
+    tp_target="$1"
+    tp_cmd="$2"
+
+    case "${WEZCLD_TINT:-}" in
+        off|0|false|no) return 0 ;;
+    esac
+    # The leader is the pane you are typing in; it keeps the scheme's own colours.
+    [ "$tp_target" != "$LEADER_PANE" ] || return 0
+
+    tp_color=$(extract_flag agent-color "$tp_cmd") || tp_color=""
+    [ -n "$tp_color" ] || return 0
+
+    tp_bg=$(tint_override "$tp_color" || tint_default "$tp_color") || return 0
+    [ -n "$tp_bg" ] || return 0
+    tp_cursor=$(cursor_default "$tp_color") || tp_cursor=""
+    tp_name=$(extract_flag agent-name "$tp_cmd") || tp_name=""
+
+    tp_tty=$(pane_tty "$tp_target") || return 0
+    [ -n "$tp_tty" ] || return 0
+    [ -w "$tp_tty" ] || return 0
+
+    {
+        printf '\033]11;%s\007' "$tp_bg"
+        if [ -n "$tp_cursor" ]; then
+            printf '\033]12;%s\007' "$tp_cursor"
+        fi
+        set_user_var wezcld_tint "$tp_bg"
+        set_user_var wezcld_color "$tp_color"
+        if [ -n "$tp_name" ]; then
+            set_user_var wezcld_agent "$tp_name"
+        fi
+    } > "$tp_tty" 2>/dev/null || true
+    return 0
+}
+
 # --- Commands --------------------------------------------------------------
 # Each command runs in the current shell (never a command substitution) so that
 # the lock bookkeeping, the EXIT trap and `exit` all act on the real process. It
@@ -351,6 +502,8 @@ do_run() {
             fi
         done
     fi
+
+    tint_pane "$target" "$cmd"
 
     printf '%s\n' "$cmd" | wezterm cli send-text --no-paste --pane-id "$target"
 }
