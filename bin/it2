@@ -505,6 +505,23 @@ do_run() {
 
     tint_pane "$target" "$cmd"
 
+    # The text is typed into the pane's tty. A pane split a moment ago may not
+    # have its shell's line editor up yet, and until then the tty is in
+    # canonical mode, which keeps at most MAX_CANON bytes of a line (1024 on
+    # macOS) and drops the rest, newline included. Claude Code's teammate
+    # command runs past 1100 bytes, so it landed cut off and never ran. A long
+    # command is therefore written to a private script and only a short line
+    # that sources it is typed; sourcing keeps it running in the pane's own
+    # shell exactly as typed text would, and the script removes itself first.
+    if [ "${#cmd}" -gt "${WEZCLD_SEND_MAX:-512}" ]; then
+        script="$STATE_DIR/run-$target-$$.sh"
+        {
+            printf 'rm -f -- %s\n' "$(shquote "$script")"
+            printf '%s\n' "$cmd"
+        } > "$script"
+        cmd=". $(shquote "$script")"
+    fi
+
     printf '%s\n' "$cmd" | wezterm cli send-text --no-paste --pane-id "$target"
 }
 

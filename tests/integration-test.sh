@@ -251,6 +251,26 @@ else
     fail "session run treats -- as end of options" "got '$(sent_text)'"
 fi
 
+# Test 44: a command longer than the tty line limit is sent as a sourced script
+long_cmd="env $(printf 'VAR%s=value ' $(seq 1 120))echo done"
+run_with_stub session run -s 5 "$long_cmd"
+sent=$(sent_text)
+script_path=$(printf '%s' "$sent" | sed -n "s/^\. '\{0,1\}\([^']*\)'\{0,1\}\$/\1/p")
+if [ -n "$script_path" ] && [ "${#sent}" -lt 200 ] && [ -f "$script_path" ] &&
+   [ "$(sed -n 2p "$script_path")" = "$long_cmd" ] &&
+   [ "$(stat -f %Lp "$script_path" 2>/dev/null || stat -c %a "$script_path")" = "600" ]; then
+    pass "session run sends a long command through a private script"
+else
+    fail "session run sends a long command through a private script" "got '$sent'"
+fi
+
+# Test 45: sourcing that script runs the command and removes the script
+if [ -n "$script_path" ] && [ "$(sh -c ". '$script_path'")" = "done" ] && [ ! -e "$script_path" ]; then
+    pass "the long-command script runs once and deletes itself"
+else
+    fail "the long-command script runs once and deletes itself" "script '$script_path'"
+fi
+
 # Test 43: --raw joins several arguments verbatim so operators stay live
 run_with_stub session run -s 5 --raw 'cd /tmp' '&&' make
 if [ "$(sent_text)" = "cd /tmp && make" ]; then
